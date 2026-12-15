@@ -198,10 +198,16 @@ class ConsultationService {
   /// candidates, nextSince }` — and reading it flat left the offer and answer
   /// always empty: the lawyer never answered, the client never connected, and
   /// both sat on "Connecting…". The two halves are merged here.
+  ///
+  /// `shareFit=contain` tells the server this app shows a shared screen whole
+  /// (RemoteVideo) instead of cropping it to fill the phone. The browser then
+  /// sends the screen as it is, at full resolution, rather than redrawing it
+  /// smaller onto a tall, phone-shaped picture as it does for older app
+  /// versions. A server that does not know the flag ignores it.
   Future<CallState> callState(String id, {int since = 0}) async {
     final data = await _api.get(
       Endpoints.consultationCall(id),
-      query: {'since': since},
+      query: {'since': since, 'shareFit': 'contain'},
     );
     final map = J.map(data);
     final call = J.map(map['call']);
@@ -245,6 +251,14 @@ class ConsultationService {
         if (answer != null) 'answer': answer,
         if (candidate != null) 'candidate': candidate,
       });
+
+  /// This side started or stopped showing its screen, so the other side can
+  /// show it whole (the browser reads it as `remoteSharing`).
+  Future<void> callSharing(String id, {required String callId, required bool sharing}) =>
+      _api.post(
+        Endpoints.consultationCall(id),
+        body: {'action': 'share', 'callId': callId, 'sharing': sharing},
+      );
 
   Future<CallState> _call(String id, Map<String, dynamic> body) async {
     final data = await _api.post(Endpoints.consultationCall(id), body: body);

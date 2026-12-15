@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../../core/platform/pip.dart';
 import '../../core/utils/formatters.dart';
 import '../../routing/app_router.dart';
 import '../../state/video_call.dart';
+import 'remote_video.dart';
 
 /// A running video consultation, over the rest of the app.
 ///
@@ -66,10 +66,7 @@ class _PipView extends StatelessWidget {
     return ColoredBox(
       color: Colors.black,
       child: call.connected
-          ? RTCVideoView(
-              call.remoteRenderer,
-              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-            )
+          ? RemoteVideo(renderer: call.remoteRenderer, sharing: call.remoteSharing)
           : const Center(
               child: Text(
                 'Connecting…',
@@ -171,10 +168,7 @@ class _BubbleState extends State<_Bubble> {
                 children: [
                   const ColoredBox(color: Color(0xFF0B1F3A)),
                   if (call.connected)
-                    RTCVideoView(
-                      call.remoteRenderer,
-                      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                    )
+                    RemoteVideo(renderer: call.remoteRenderer, sharing: call.remoteSharing)
                   else
                     Center(
                       child: Icon(

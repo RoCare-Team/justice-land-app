@@ -9,6 +9,7 @@ import '../core/config/app_config.dart';
 import '../core/network/api_exception.dart';
 import '../core/platform/ongoing_call.dart';
 import '../core/platform/pip.dart';
+import '../core/platform/screen_broadcast.dart';
 import '../features/consultation/call_clock.dart';
 import '../features/consultation/call_recorder.dart';
 import '../models/consultation.dart';
@@ -149,7 +150,24 @@ class VideoCall extends ChangeNotifier {
   /// send two different answers.
   bool _polling = false;
 
+  /// This side's screen, sent in place of the camera while it is shared.
+  MediaStream? _screenStream;
+  bool _sharing = false;
+  bool _startingShare = false;
+
+  /// The other side is showing their screen (as the server reports it).
+  bool _remoteSharing = false;
+
   bool get ready => _ready;
+  bool get sharingScreen => _sharing;
+  bool get startingShare => _startingShare;
+  bool get remoteSharing => _remoteSharing;
+
+  /// iPhone: through the ReplayKit broadcast extension (ios/BroadcastExtension).
+  StreamSubscription<void>? _broadcastStopped;
+
+  bool get canShareScreen =>
+      defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS;
   bool get connecting => _connecting;
   bool get connected => _connected;
   bool get micOn => _micOn;
@@ -571,6 +589,11 @@ class VideoCall extends ChangeNotifier {
         return;
       }
 
+      if (state.remoteSharing != _remoteSharing) {
+        _remoteSharing = state.remoteSharing;
+        _notify();
+      }
+
       // The lawyer's side: adopt the client's offer, then answer it.
       if (isAdvocate && !_remoteSet && state.offer.isNotEmpty) {
         final map = jsonDecode(state.offer) as Map<String, dynamic>;
@@ -635,6 +658,8 @@ class VideoCall extends ChangeNotifier {
   /// Closes the connection but keeps the camera open, so the next call in the
   /// same session can start without asking for it again.
   Future<void> _teardownPeer() async {
+    await _dropScreenShare();
+    _remoteSharing = false;
     final peer = _peer;
     _peer = null;
     await peer?.close();
@@ -672,6 +697,146 @@ class VideoCall extends ChangeNotifier {
     await Helper.switchCamera(track);
     _frontCamera = !_frontCamera;
     _notify();
+  }
+
+  // ── Screen sharing ───────────────────────────────────────────────────────
+
+  /// The connection's video sender: the camera's, or the screen's while it
+  /// is shared.
+  Future<RTCRtpSender?> _videoSender() async {
+    final peer = _peer;
+    if (peer == null) return null;
+    for (final sender in await peer.getSenders()) {
+      if (sender.track?.kind == 'video') return sender;
+    }
+    return null;
+  }
+
+  /// Sends this phone's screen instead of the camera. The screen's track
+  /// takes the camera's place on the same connection (replaceTrack), so the
+  /// call never renegotiates — this signalling only does one offer/answer —
+  /// and the other side, app or browser, needs nothing new to show it.
+  ///
+  /// Returns a message to show when sharing could not start; null when it
+  /// started or the user backed out of the system prompt.
+  Future<String?> startScreenShare() async {
+    if (!canShareScreen || _sharing || _startingShare || _closed) return null;
+    if (_peer == null || !_connected) return 'Screen sharing starts once the call is connected.';
+    _startingShare = true;
+    _notify();
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    var serviceSharing = false;
+    MediaStream? stream;
+    try {
+      if (ios) {
+        // iOS's broadcast picker. getDisplayMedia opens it and answers at
+        // once; frames only come once the user taps Start Broadcast, so the
+        // camera is swapped out only then — closing the picker leaves the
+        // call exactly as it was.
+        final started = ScreenBroadcast.waitForStart();
+        stream = await navigator.mediaDevices.getDisplayMedia(<String, dynamic>{
+          'video': {'deviceId': 'broadcast'},
+          'audio': false,
+        });
+        if (!await started) {
+          await _stopStream(stream);
+          stream = null;
+          return null;
+        }
+      } else {
+        // Android's "start recording or casting?" prompt. Asked first:
+        // Android 14 only lets the call service take on screen capture after.
+        if (!await Helper.requestCapturePermission()) return null;
+        serviceSharing = await OngoingCall.setSharing(this, sharing: true);
+        if (!serviceSharing) return 'Could not start screen sharing on this phone.';
+        // The service switches type on the main thread; let it land before
+        // the capture starts.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        stream = await navigator.mediaDevices.getDisplayMedia(<String, dynamic>{
+          'video': true,
+          'audio': false,
+        });
+      }
+
+      final track = _firstTrack(stream.getVideoTracks());
+      final sender = await _videoSender();
+      if (_closed || track == null || sender == null) {
+        await _stopStream(stream);
+        stream = null;
+        if (serviceSharing && !_closed) await OngoingCall.setSharing(this, sharing: false);
+        return _closed ? null : 'Could not start screen sharing.';
+      }
+      await sender.replaceTrack(track);
+      _screenStream = stream;
+      _sharing = true;
+      _announceSharing(true);
+      // Stopped from outside the app: Android's notification or status-bar
+      // chip, or on iPhone the red status-bar pill / Control Center.
+      track.onEnded = () {
+        if (_sharing) unawaited(stopScreenShare());
+      };
+      if (ios) {
+        _broadcastStopped = ScreenBroadcast.stopped.listen((_) {
+          if (_sharing) unawaited(stopScreenShare());
+        });
+      }
+      return null;
+    } catch (e) {
+      debugPrint('VideoCall: screen share failed: $e');
+      if (ios) ScreenBroadcast.cancelWait();
+      if (stream != null) await _stopStream(stream);
+      if (serviceSharing && !_closed) await OngoingCall.setSharing(this, sharing: false);
+      return 'Could not start screen sharing.';
+    } finally {
+      _startingShare = false;
+      _notify();
+    }
+  }
+
+  /// Tapped share again while iOS's picker was up: stop waiting for it.
+  void cancelScreenShareStart() {
+    if (_startingShare) ScreenBroadcast.cancelWait();
+  }
+
+  /// Back to the camera.
+  Future<void> stopScreenShare() async {
+    if (!_sharing) return;
+    final camera = _firstTrack(_localStream?.getVideoTracks());
+    try {
+      final sender = await _videoSender();
+      if (sender != null && camera != null) await sender.replaceTrack(camera);
+    } catch (e) {
+      debugPrint('VideoCall: could not switch back to the camera: $e');
+    }
+    await _dropScreenShare();
+    _notify();
+  }
+
+  /// Ends the capture itself (the connection may already be gone).
+  Future<void> _dropScreenShare() async {
+    final stream = _screenStream;
+    final wasSharing = _sharing;
+    _screenStream = null;
+    _sharing = false;
+    unawaited(_broadcastStopped?.cancel());
+    _broadcastStopped = null;
+    if (stream != null) {
+      for (final track in stream.getVideoTracks()) {
+        track.onEnded = null;
+      }
+      await _stopStream(stream);
+    }
+    if (wasSharing) _announceSharing(false);
+    if (wasSharing && !_closed) await OngoingCall.setSharing(this, sharing: false);
+  }
+
+  /// Best effort: tells the other side to show the picture whole. A server
+  /// that does not know the action yet refuses it, and the browser still
+  /// shows the screen — just fitted as it would fit a camera.
+  void _announceSharing(bool on) {
+    final callId = _callId;
+    if (callId.isEmpty) return;
+    _service.callSharing(consultationId, callId: callId, sharing: on).then((_) {}, onError: (_) {});
   }
 
   Future<void> _applySpeaker() async {
@@ -737,6 +902,7 @@ class VideoCall extends ChangeNotifier {
   }
 
   Future<void> _teardown() async {
+    await _dropScreenShare();
     final prepared = _prePeer;
     _prePeer = null;
     prepared?.then((p) => p.close(), onError: (_) {});

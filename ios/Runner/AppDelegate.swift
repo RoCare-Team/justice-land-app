@@ -39,5 +39,53 @@ import UserNotifications
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "JusticelandScreenBroadcast") {
+      ScreenBroadcastEvents.shared.attach(messenger: registrar.messenger())
+    }
+  }
+}
+
+/// Screen sharing in a video call runs in BroadcastExtension, a separate
+/// process. It signals the app through Darwin notifications when the user
+/// actually starts sharing in iOS's picker, and when sharing stops (the red
+/// status-bar pill, Control Center); these are passed on to Dart over
+/// `justiceland/broadcast` as "started" / "stopped" — see
+/// lib/core/platform/screen_broadcast.dart.
+final class ScreenBroadcastEvents {
+  static let shared = ScreenBroadcastEvents()
+
+  private static let started = "iOS_BroadcastStarted"
+  private static let stopped = "iOS_BroadcastStopped"
+
+  private var channel: FlutterMethodChannel?
+  private var observing = false
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "justiceland/broadcast", binaryMessenger: messenger)
+    guard !observing else { return }
+    observing = true
+    let center = CFNotificationCenterGetDarwinNotifyCenter()
+    let observer = Unmanaged.passUnretained(self).toOpaque()
+    for name in [ScreenBroadcastEvents.started, ScreenBroadcastEvents.stopped] {
+      CFNotificationCenterAddObserver(
+        center,
+        observer,
+        { _, observer, name, _, _ in
+          guard let observer = observer, let name = name else { return }
+          let events = Unmanaged<ScreenBroadcastEvents>.fromOpaque(observer).takeUnretainedValue()
+          events.forward(name.rawValue as String)
+        },
+        name as CFString,
+        nil,
+        .deliverImmediately
+      )
+    }
+  }
+
+  private func forward(_ name: String) {
+    let event = name == ScreenBroadcastEvents.started ? "started" : "stopped"
+    DispatchQueue.main.async { [weak self] in
+      self?.channel?.invokeMethod(event, arguments: nil)
+    }
   }
 }

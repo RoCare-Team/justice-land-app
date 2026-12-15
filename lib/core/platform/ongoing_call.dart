@@ -31,6 +31,25 @@ class OngoingCall {
     }
   }
 
+  /// Adds (or drops) screen sharing on the running service: Android 10+ only
+  /// lets an app capture the screen while a mediaProjection foreground
+  /// service runs. False if [owner] does not hold the service or the switch
+  /// failed — capturing anyway would be refused, or crash the app.
+  static Future<bool> setSharing(Object owner, {required bool sharing}) async {
+    if (!_supported || !identical(_owner, owner)) return false;
+    try {
+      return await _channel.invokeMethod<bool>('start', {
+            'title': 'Justiceland video consultation',
+            'video': true,
+            'sharing': sharing,
+          }) ??
+          false;
+    } catch (e) {
+      debugPrint('OngoingCall.setSharing failed: $e');
+      return false;
+    }
+  }
+
   static Future<void> stop(Object owner) async {
     if (!_supported || !identical(_owner, owner)) return;
     _owner = null;

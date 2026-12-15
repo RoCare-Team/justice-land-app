@@ -456,9 +456,13 @@ class CallState {
     this.startedAt,
     this.endedAt,
     this.endedReason = '',
+    this.remoteSharing = false,
   });
 
   final String id;
+
+  /// The other side is sending their screen rather than their camera.
+  final bool remoteSharing;
 
   /// 'idle' | 'ringing' | 'connected' | 'ended' | 'rejected'
   final String status;
@@ -495,6 +499,7 @@ class CallState {
         startedAt: J.date(j['startedAt']),
         endedAt: J.date(j['endedAt']),
         endedReason: J.str(j['endedReason'] ?? j['reason']),
+        remoteSharing: J.flag(j['remoteSharing']),
       );
 }
 

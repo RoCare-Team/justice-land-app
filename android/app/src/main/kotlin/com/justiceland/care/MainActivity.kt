@@ -55,6 +55,7 @@ class MainActivity : FlutterActivity() {
                         applicationContext,
                         call.argument<String>("title"),
                         call.argument<Boolean>("video") == true,
+                        call.argument<Boolean>("sharing") == true,
                     )
                 )
                 "stop" -> {
